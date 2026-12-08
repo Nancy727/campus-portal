@@ -1,136 +1,369 @@
-# 🎓 Campus Portal: result-day-ready, self-healing, on AWS
+<div align="center">
 
-A college portal where **students check semester results** (main feature) and **pre-order canteen food** (second module), running on a DevOps platform built to survive the result-day traffic spike:
+# 🎓 Campus Portal
 
-- **CloudFormation**: VPC, subnet, security group and EC2, created and deleted with one command
-- **Jenkins**: build → **Trivy** security gate → push → **blue-green deploy** → automatic rollback
-- **Prometheus + Grafana**: live dashboards and alerts that trigger **self-healing**
-- **k6**: result-day and lunch-rush load tests that produce the numbers for your CV
+**A self-healing, zero-downtime results platform built to survive result day.**
 
-## Architecture
+Students check semester results and pre-order canteen food. Behind the portal, the platform deploys with zero downtime, blocks vulnerable images before release, and recovers from failures on its own.
+
+![AWS](https://img.shields.io/badge/AWS-EC2%20%7C%20VPC%20%7C%20CloudFormation-FF9900?logo=amazonaws&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![Jenkins](https://img.shields.io/badge/Jenkins-CI%2FCD-D24939?logo=jenkins&logoColor=white)
+![Trivy](https://img.shields.io/badge/Trivy-DevSecOps-1904DA?logo=aqua&logoColor=white)
+![Prometheus](https://img.shields.io/badge/Prometheus-Metrics-E6522C?logo=prometheus&logoColor=white)
+![Grafana](https://img.shields.io/badge/Grafana-Dashboards%20%26%20Alerts-F46800?logo=grafana&logoColor=white)
+![k6](https://img.shields.io/badge/k6-Load%20Testing-7D64FF?logo=k6&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-App-FF4B4B?logo=streamlit&logoColor=white)
+
+[Problem](#-the-problem) · [Architecture](#-architecture) · [Quick start](#-quick-start-local) · [Deploy to AWS](#%EF%B8%8F-deploy-to-aws) · [CI/CD](#-cicd-pipeline) · [Observability](#-observability--self-healing) · [Benchmarks](#-benchmarks) · [Runbook](#-runbook)
+
+</div>
+
+---
+
+## 📌 The problem
+
+On result day, every student in a college opens the portal within the same few minutes. Typical college portals:
+
+- **slow down or crash** under the spike, because every request hits the database;
+- **go offline during fixes**, because deploying means stopping the server;
+- **stay down until someone notices**, because nothing watches them;
+- **ship with known vulnerabilities**, because nothing scans the image.
+
+Campus Portal fixes each of these with standard DevOps practice: infrastructure as code, a cache in front of the database, blue-green releases, a security gate in CI, and alert-driven self-healing. It is measured with load tests, not assumed.
+
+## ✨ Features
+
+### Application
+| Module | Capabilities |
+|---|---|
+| **Results** (core) | Lookup by roll and registration number · SGPA, percentage, credits, per-subject grades · PASS/BACKLOG status · downloadable PDF marksheet |
+| **Canteen pre-order** | Menu with categories · cart and pickup slot · order number · live order tracking (Placed → Preparing → Ready → Picked up) |
+| **Admin console** | One-switch publishing so every student sees results at the same moment · validated CSV bulk import with preview · canteen order board · live stats and cache controls |
+
+### Platform
+| Capability | Implementation |
+|---|---|
+| Infrastructure as code | CloudFormation: VPC, IGW, public subnet, route table, security group, EC2 (IMDSv2 enforced, encrypted gp3 EBS) |
+| Zero-downtime releases | Blue-green on Nginx with health-gated cut-over and **automatic rollback** |
+| Shift-left security | Trivy image scan as a **blocking gate** on CRITICAL CVEs, plus a Trivy IaC scan of the CloudFormation template |
+| Spike protection | Redis read-through cache, negative caching for invalid lookups, Nginx per-IP rate limiting |
+| Observability | Prometheus (app, host), a provisioned Grafana dashboard, Grafana-managed alert rules |
+| Self-healing | Grafana alert → webhook → Jenkins job → restart or redeploy of the last known-good image |
+| Performance validation | k6 scenarios for the result-day spike, real browser lookups and the canteen lunch rush |
+| Hardened images | Multi-stage build, slim base, non-root user, built-in `HEALTHCHECK` |
+
+## 🏗 Architecture
 
 ```mermaid
 flowchart LR
-  dev[Developer] -->|git push| gh[GitHub]
+  dev([Developer]) -->|git push| gh[(GitHub)]
   gh -->|webhook| jenkins
-  subgraph AWS VPC 10.20.0.0/16 - public subnet
-    subgraph EC2 host - Docker
-      nginx[Nginx\nrate limit + blue/green switch]
-      blue[app_blue\nStreamlit]
-      green[app_green\nStreamlit]
-      pg[(PostgreSQL)]
-      redis[(Redis cache)]
-      jenkins[Jenkins + Trivy]
-      prom[Prometheus]
-      graf[Grafana\ndashboards + alerts]
-      node[node-exporter]
+
+  subgraph aws[AWS · VPC 10.20.0.0/16]
+    subgraph subnet[Public subnet 10.20.1.0/24]
+      subgraph ec2[EC2 · Docker host]
+        nginx[Nginx<br/>rate limit · blue/green switch]
+        blue[app_blue<br/>Streamlit]
+        green[app_green<br/>Streamlit]
+        redis[(Redis<br/>cache)]
+        pg[(PostgreSQL)]
+        jenkins[Jenkins<br/>+ Trivy]
+        prom[Prometheus]
+        graf[Grafana<br/>dashboards · alerts]
+        node[node-exporter]
+      end
     end
   end
-  students((Students)) -->|HTTP :80| nginx
-  nginx --> blue & green
+
+  users([Students]) -->|HTTP :80| nginx
+  nginx -->|live colour| blue
+  nginx -.->|idle colour| green
   blue & green --> redis --> pg
   prom -->|scrape :8000| blue & green
   prom --> node
   graf --> prom
   graf -->|alert webhook| jenkins
-  jenkins -->|docker build / run / switch| blue & green
+  jenkins -->|build · scan · deploy · heal| blue & green
 ```
 
-## Features
+### Request path on result day
 
-| Students | Exam cell / canteen staff (Admin) | Platform |
-|---|---|---|
-| Result lookup by roll + registration number | One switch publishes results for everyone at once | Blue-green, zero-downtime deploys |
-| SGPA, percentage, grade chips, PASS/BACKLOG badge | CSV upload with validation and preview | Automatic rollback if the health check fails |
-| Download PDF marksheet | Live stats: students, pass rate, orders, revenue | Trivy image gate and IaC scan |
-| Canteen menu, cart, pickup slot, order number | Order board: Placed → Preparing → Ready → Picked up | Redis cache and Nginx rate limit for the spike |
-| Track order status | Clear cache, see live colour/version | Grafana alerts → Jenkins self-heal |
+1. A student opens the portal. Nginx enforces the per-IP rate limit and proxies to the **live colour**.
+2. The app checks **Redis** first (`result:{roll}:{reg}`). On a miss it queries **PostgreSQL**, then caches the result for 1 h (or for 60 s if nothing was found).
+3. Each lookup records latency and cache source (`cache` / `db`) to Prometheus, so cache effectiveness shows up on the dashboard.
 
-## Project structure
+### Design decisions
 
+| Decision | Rationale |
+|---|---|
+| Single EC2 host, no ALB or NAT gateway | Keeps the demo environment around ₹2–3/hour. Blue-green on Nginx gives the same zero-downtime property as ALB target-group switching. |
+| Blue-green rather than rolling | Instant cut-over and instant rollback, and the previous colour stays available until the new one is proven healthy. |
+| Grafana alerting rather than Alertmanager | One component fewer. Grafana evaluates rules against Prometheus and calls the Jenkins webhook directly. |
+| Read-through cache with negative caching | Result data is read-heavy and changes only on publish, so cache invalidation is explicit (on upload or publish). |
+| Metrics on a side port (`:8000`) | Streamlit has no custom routes, so `prometheus_client` serves `/metrics` from the same process. |
+| Health = Streamlit and database | `python -m core.healthcheck` fails if either is down. Redis is treated as optional: the app degrades to the database. |
+
+## 🧰 Tech stack
+
+| Layer | Technology |
+|---|---|
+| Application | Python 3.12, Streamlit, fpdf2 |
+| Data | PostgreSQL 16, Redis 7 |
+| Edge | Nginx 1.27 |
+| Containers | Docker, Docker Compose |
+| Cloud | AWS EC2, VPC, Security Groups, SSM Parameter Store (AMI lookup) |
+| Infrastructure as code | AWS CloudFormation |
+| CI/CD | Jenkins (declarative pipelines), Generic Webhook Trigger |
+| Security | Trivy (image and IaC scanning) |
+| Observability | Prometheus, node-exporter, Grafana |
+| Performance testing | k6 (HTTP and browser modules) |
+
+## 📂 Repository layout
+
+```text
+.
+├── app/                       # Streamlit application
+│   ├── main.py                #   entry point and navigation
+│   ├── views/                 #   results, canteen and admin pages
+│   ├── core/                  #   db pool, cache, metrics, results logic, PDF, UI kit, healthcheck
+│   ├── sample_data/           #   demo results (300 students)
+│   └── Dockerfile             #   multi-stage, non-root, HEALTHCHECK
+├── nginx/                     # Reverse proxy: rate limiting, websocket proxying, blue/green switch.sh
+├── deploy/
+│   ├── deploy.sh              # Blue-green deploy with health gate and automatic rollback
+│   └── selfheal.sh            # Restart, then fall back to redeploying the last good image
+├── jenkins/                   # Jenkins image (Docker CLI and Trivy), plugins, self-heal pipeline
+├── Jenkinsfile                # Main CI/CD pipeline
+├── infra/campus-portal.yml    # CloudFormation stack
+├── monitoring/                # Prometheus config, Grafana datasource, dashboard and alert rules
+├── loadtest/                  # k6 scenarios and test data
+├── scripts/                   # AWS deploy/teardown, zero-downtime probe, chaos test, data generator
+├── docker-compose.yml         # Platform services (profiles: local, ci)
+└── .env.example               # Configuration template
 ```
-app/                     Streamlit app (main.py, views/, core/), Dockerfile, sample data
-nginx/                   Nginx image: rate limiting, websocket proxy, blue/green switch.sh
-deploy/                  deploy.sh (blue-green + rollback), selfheal.sh
-jenkins/                 Jenkins image (Docker CLI + Trivy), plugins, self-heal pipeline
-Jenkinsfile              Main CI/CD pipeline
-infra/campus-portal.yml  CloudFormation: VPC, IGW, subnet, routes, SG, EC2 (IMDSv2, encrypted EBS)
-monitoring/              Prometheus config, Grafana datasource, dashboard and alert rules
-loadtest/                k6: result_day.js, result_lookup_browser.js, lunch_rush.js
-scripts/                 deploy-aws.ps1, teardown-aws.ps1, zero-downtime-check.ps1, chaos-test.sh
-```
 
----
+## 🚀 Quick start (local)
 
-## 1. Run it locally (Docker Desktop)
+**Prerequisites:** Docker Desktop (or Docker Engine with Compose v2).
 
-```powershell
-copy .env.example .env          # then edit the passwords
+```bash
+git clone https://github.com/Nancy727/campus-portal.git
+cd campus-portal
+cp .env.example .env            # Windows: copy .env.example .env, then change the passwords
 docker compose --profile local up -d --build
 ```
 
-- Portal: http://localhost (via Nginx), or http://localhost:8501 (direct)
-- Admin: http://localhost/admin → sign in with `ADMIN_PASSWORD` → **Results** tab → switch **Results are live** on
-- Try roll **1**, reg **12300001** (300 demo students are loaded; see `loadtest/students.json`)
-- Grafana: http://localhost:3000 (admin / `GRAFANA_PASSWORD`) → *Campus Portal - Result Day*
-- Prometheus: http://localhost:9090
+| Service | URL | Credentials |
+|---|---|---|
+| Portal | http://localhost | none |
+| Admin console | http://localhost/admin | `ADMIN_PASSWORD` |
+| Grafana | http://localhost:3000 | `admin` / `GRAFANA_PASSWORD` |
+| Prometheus | http://localhost:9090 | none |
 
-To run without Docker for UI work: `docker compose up -d db redis`, then in `app/`:
-`pip install -r requirements.txt`, `$env:DATABASE_URL="postgresql://campus:<pw>@localhost:5432/campus"` (expose port 5432 first), `streamlit run main.py`.
+Then:
+1. Sign in to **Admin** → **Results** → switch on **Results are live**.
+2. On the portal, look up roll `1`, registration `12300001`. All 300 demo students are listed in `loadtest/students.json`.
 
-## 2. Push to GitHub
+Stop with `docker compose --profile local down` (add `-v` to wipe data).
 
-The EC2 host clones the repo at boot, so make it **public** (or change UserData to use a token).
-In VS Code: *Source Control → Publish to GitHub → public*, or:
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `DB_PASSWORD` / `DATABASE_URL` | none | PostgreSQL credentials and DSN |
+| `REDIS_URL` | `redis://redis:6379/0` | Cache endpoint |
+| `ADMIN_PASSWORD` | none | Admin console password |
+| `GRAFANA_PASSWORD` | none | Grafana admin password |
+| `CACHE_ENABLED` | `true` | Turns the Redis cache on or off (for cache vs no-cache benchmarks) |
+| `SEED_SAMPLE_DATA` | `true` | Loads demo results on first boot if the table is empty |
+
+## ☁️ Deploy to AWS
+
+**Prerequisites:** AWS CLI v2 configured (`aws configure`), an EC2 key pair in the target region, and this repository on GitHub. The repository must be **public**, because the host clones it at boot.
 
 ```powershell
-git init; git add .; git commit -m "Campus portal"
-git branch -M main
-git remote add origin https://github.com/<you>/campus-portal.git
-git push -u origin main
+.\scripts\deploy-aws.ps1 -KeyName <ec2-key-pair> -GitRepoUrl https://github.com/<user>/campus-portal.git
 ```
 
-## 3. Deploy to AWS
 
-Prerequisites: AWS CLI v2 (`aws configure`), and an EC2 key pair in your region (EC2 console → Key pairs → Create).
+The script detects your public IP and asks for the database, admin and Grafana passwords. CloudFormation then creates the stack and prints its outputs (Portal, Jenkins, Grafana and Prometheus URLs, plus the SSH command).
 
-```powershell
-.\scripts\deploy-aws.ps1 -KeyName <your-key> -GitRepoUrl https://github.com/<you>/campus-portal.git
-```
+**What the stack provisions**
 
-The script prints the Portal, Jenkins, Grafana and Prometheus URLs. Wait about 5-8 minutes for the host to build the containers (`ssh` in and run `tail -f /var/log/campus-bootstrap.log`).
-
-> 💸 **Cost:** a t3.small plus a public IPv4 address costs a few rupees an hour. There's no NAT gateway or load balancer. **Run `.\scripts\teardown-aws.ps1` after every session.**
-
-## 4. Set up Jenkins (once)
-
-1. Open `JenkinsUrl`. Get the unlock password with `ssh` → `docker exec campus-jenkins cat /var/jenkins_home/secrets/initialAdminPassword`. Choose *Install suggested plugins* (the needed ones are pre-installed) and create your user.
-2. *Manage Jenkins → Credentials → Global → Add*: **Username with password**, ID `dockerhub`, your Docker Hub username and an access token. (No Docker Hub account? Add the global environment variable `SKIP_PUSH=true`.)
-3. *New Item → Pipeline* `campus-portal` → *Pipeline script from SCM* → Git → your repo URL, branch `main`, script path `Jenkinsfile`. Tick **GitHub hook trigger for GITScm polling**.
-4. *New Item → Pipeline* `campus-selfheal` → same repo, script path `jenkins/selfheal.Jenkinsfile`. **Build it once by hand** so the webhook trigger registers.
-5. GitHub repo → *Settings → Webhooks → Add*: `http://<JenkinsUrl>/github-webhook/`, content type JSON. Because the Jenkins port only allows your IP, either add GitHub's hook IP ranges to the security group or just press *Build Now* after pushing.
-6. Run `campus-portal` once. Blue goes live, and every later push deploys to the other colour.
-
-## 5. Measure the numbers for your CV
-
-| Metric | How |
+| Resource | Configuration |
 |---|---|
-| **Deploy time** | Jenkins stage timings, or `/var/jenkins_home/campus-state/deploys.log` in the Jenkins container. Compare with doing it by hand (ssh, build, stop, run). |
-| **Failed requests during deploy** | Run `.\scripts\zero-downtime-check.ps1 -Url http://<ec2-dns>`, trigger a build, Ctrl+C when done. |
-| **Rollback** | Push a commit that breaks the app (e.g. wrong `DATABASE_URL` default). The health check fails, traffic stays on the old colour, and the build goes red. |
-| **MTTR, self-heal vs manual** | SSH in and run `bash scripts/chaos-test.sh`. For the manual baseline, pause the *App down* alert in Grafana and run `bash scripts/chaos-test.sh --manual`. History is in `campus-state/mttr.log`. |
-| **Result-day load** | `k6 run -e BASE_URL=http://<ec2-dns> loadtest/result_day.js` → p95 latency and error rate at 500 VUs |
-| **Real lookups, cache vs no cache** | `k6 run -e BASE_URL=... -e VUS=20 loadtest/result_lookup_browser.js`, once with `CACHE_ENABLED=true` and once with `false` (edit `.env` on the host, redeploy). Grafana shows p95 by source. |
-| **Rate limiter** | `k6 run -e BASE_URL=... -e NO_BYPASS=1 loadtest/result_day.js` → `rate_limited_429` count |
-| **CVEs / image size** | `trivy-image.txt` artifact and `docker images`. Compare a single-stage `python:3.12` build with this multi-stage slim one. |
+| VPC | `10.20.0.0/16`, DNS support and hostnames enabled |
+| Subnet | Public `10.20.1.0/24` in the first AZ, routed through an Internet Gateway |
+| Security group | `80` open to the internet; `22`, `8080`, `3000`, `9090` restricted to **your IP only** |
+| EC2 | Amazon Linux 2023 (latest AMI from SSM), `t3.small` by default, IMDSv2 required, 20 GB encrypted gp3, 2 GB swap |
+| Bootstrap (UserData) | Installs Docker, Compose and Buildx, clones the repo, writes `.env` (mode 600), starts the platform with `docker compose --profile ci up -d --build` |
 
-Example CV bullet (fill in your measured numbers):
+Bootstrap takes about 5–8 minutes after the stack completes. To follow it:
 
-> Built a result-day-ready campus portal (Streamlit, PostgreSQL, Redis) on AWS EC2 in a CloudFormation-provisioned VPC, with a Jenkins blue-green pipeline, Trivy security gates and Prometheus/Grafana self-healing. It sustained **X** concurrent users at **Y ms** p95 with **0** failed requests during live deploys, and cut MTTR from **A min** to **B s**.
+```bash
+ssh -i <key>.pem ec2-user@<public-dns>
+sudo tail -f /var/log/campus-bootstrap.log     # ends with "BOOTSTRAP DONE"
+```
 
-## Notes and limits
+**Teardown.** Delete the stack after every session to stop billing:
 
-- Streamlit keeps a websocket per browser tab. During a blue-green switch, open tabs reconnect to the new colour automatically (about 1 s). New page loads never fail.
-- Nginx's state (live colour) resets if the nginx container is recreated. Run the pipeline again to set it.
-- Jenkins runs as root with the Docker socket mounted. That's fine for a demo host, but a production setup would use a separate build agent.
-- `X-Loadtest: campus-k6` bypasses the rate limiter for load tests. Change the key in `nginx/nginx.conf` and the k6 scripts before a public demo.
+```powershell
+.\scripts\teardown-aws.ps1
+```
+
+## 🔁 CI/CD pipeline
+
+```mermaid
+flowchart LR
+  A[Checkout] --> B[Build image] --> C{Trivy image scan<br/>CRITICAL?}
+  C -- found --> X[❌ Fail build<br/>nothing deployed]
+  C -- clean --> D[Trivy IaC scan<br/>report]
+  D --> E[Push to Docker Hub]
+  E --> F[Start idle colour] --> G{Health check}
+  G -- fail --> R[↩️ Remove new container<br/>old colour keeps serving]
+  G -- pass --> H[Switch Nginx] --> I[Drain and stop old colour] --> J[Smoke test]
+```
+
+| Stage | What it does | Fails the build when |
+|---|---|---|
+| Build image | Multi-stage Docker build of `app/`, tagged with the build number | Build errors |
+| Trivy: image scan | Writes a HIGH/CRITICAL report as an artifact, then gates on fixable CRITICAL CVEs | Any fixable CRITICAL CVE |
+| Trivy: IaC scan | Scans `infra/` for misconfigurations, report archived | Never (report only; public `:80` is intentional) |
+| Push | Tags and pushes `<user>/campus-portal:<build>` (skip with `SKIP_PUSH=true`) | Registry or auth errors |
+| Blue-green deploy | `deploy/deploy.sh`: start idle colour → health gate → `switch.sh` → drain → stop old | The health check fails (auto-rollback) |
+| Smoke test | `curl` through Nginx on the Docker network | Non-2xx response |
+
+### Jenkins setup (one time)
+
+1. Open the Jenkins URL. Unlock it with `docker exec campus-jenkins cat /var/jenkins_home/secrets/initialAdminPassword` and create an admin user. The required plugins are already baked into the image.
+2. **Credentials** → add *Username with password*, ID `dockerhub`, using a Docker Hub access token. Alternatively, set the global environment variable `SKIP_PUSH=true`.
+3. **Pipeline `campus-portal`**: *Pipeline script from SCM* → this repo → `Jenkinsfile`. Enable *GitHub hook trigger for GITScm polling*.
+4. **Pipeline `campus-selfheal`**: same repo → `jenkins/selfheal.Jenkinsfile`. **Run it once by hand** to register the webhook trigger.
+5. Optional: add a GitHub webhook pointing at `http://<jenkins>/github-webhook/`. Port 8080 only allows your IP, so either allow GitHub's hook ranges or trigger builds by hand.
+
+## 📈 Observability & self-healing
+
+**Dashboard.** *Campus Portal – Result Day* is provisioned automatically in Grafana. It shows:
+- app availability and the live colour/version
+- result lookups per second, split by `cache` and `db`, and the cache hit ratio
+- lookup latency at p50, p95 and p99
+- found vs not-found lookups, orders per minute and admin actions
+- EC2 CPU, memory and network (node-exporter)
+
+**Application metrics** (`:8000/metrics`)
+
+| Metric | Type | Labels |
+|---|---|---|
+| `campus_result_lookups_total` | Counter | `outcome`, `source` |
+| `campus_result_lookup_seconds` | Histogram | `source` |
+| `campus_orders_placed_total` | Counter | none |
+| `campus_order_value_rupees_total` | Counter | none |
+| `campus_admin_actions_total` | Counter | `action` |
+| `campus_app_info` | Gauge | `color`, `version` |
+
+**Alert rules** (Grafana-managed, provisioned from `monitoring/grafana/provisioning/alerting/`)
+
+| Alert | Condition | For | Severity |
+|---|---|---|---|
+| App down | `sum(up{job="campus-app"}) < 1` | 30 s | critical |
+| Slow lookups | p95 `campus_result_lookup_seconds` > 500 ms | 1 m | warning |
+| High CPU | host CPU > 80 % | 2 m | warning |
+
+**Self-healing flow**
+
+```mermaid
+sequenceDiagram
+  participant P as Prometheus
+  participant G as Grafana
+  participant J as Jenkins (campus-selfheal)
+  participant D as Docker host
+  P->>G: up{job="campus-app"} = 0
+  G->>G: rule pending for 30 s, then firing
+  G->>J: POST /generic-webhook-trigger/invoke?token=…
+  J->>D: healthcheck on the live colour
+  alt container exists
+    J->>D: docker restart, poll health (≤ 60 s)
+  end
+  alt still unhealthy
+    J->>D: deploy.sh <last_good_image>
+  end
+  J->>J: append recovery time to mttr.log
+```
+
+## 🔐 Security
+
+- **Supply chain:** every image is scanned by Trivy before it can be deployed, and fixable CRITICAL CVEs block the release. Scan reports are archived on each build.
+- **Image hardening:** multi-stage build, `python:3.12-slim` base, non-root UID `10001`, no build tooling in the runtime layer.
+- **Network:** only port 80 is public. SSH, Jenkins, Grafana and Prometheus are restricted to the operator's IP in the security group.
+- **Host:** IMDSv2 required, encrypted root volume, secrets written to a `600` `.env` that is never committed (`.gitignore`).
+- **Application:** admin password compared in constant time (`hmac.compare_digest`), parameterised SQL everywhere, all user-supplied text HTML-escaped, per-IP rate limiting at the edge.
+
+## 🧪 Load testing
+
+| Scenario | Command | What it models |
+|---|---|---|
+| Result-day spike | `k6 run -e BASE_URL=http://<host> loadtest/result_day.js` | Ramp to 500 VUs, 2 min sustained peak |
+| Real lookups | `k6 run -e BASE_URL=http://<host> -e VUS=20 loadtest/result_lookup_browser.js` | Headless Chromium fills the form and waits for the marksheet |
+| Rate limiter | `k6 run -e BASE_URL=http://<host> -e NO_BYPASS=1 loadtest/result_day.js` | All VUs from one IP, so 429s are expected |
+| Lunch rush | `k6 run -e BASE_URL=http://<host> loadtest/lunch_rush.js` | 200 VUs on the canteen page |
+
+> Load tests send `X-Loadtest: campus-k6` so that single-IP traffic isn't throttled. Rotate this key in `nginx/nginx.conf` and the k6 scripts before any public exposure.
+
+## 📊 Benchmarks
+
+Measured on a `t3.small` in `ap-south-1`. Fill these in from your own runs.
+
+| Metric | Before | After | Method |
+|---|---|---|---|
+| Deployment time | _manual: … min_ | _pipeline: … min_ | Jenkins stage timings / `deploys.log` |
+| Failed requests during a release | … | **0** target | `scripts/zero-downtime-check.ps1` during a build |
+| MTTR | _manual: … min_ | _self-heal: … s_ | `scripts/chaos-test.sh` (`--manual` for baseline) |
+| Result lookup p95 at 20 browser VUs | _no cache: … ms_ | _Redis: … ms_ | `result_lookup_browser.js`, `CACHE_ENABLED` false vs true |
+| Page p95 at 500 VUs | … ms | … | `result_day.js` |
+| Image size / CRITICAL CVEs | _single-stage: … MB / …_ | _multi-stage slim: … MB / …_ | `docker images`, Trivy report |
+
+## 📖 Runbook
+
+| Situation | Action |
+|---|---|
+| Which colour is live? | `docker exec campus-nginx cat /etc/nginx/upstream/color` |
+| Manual rollback | `docker start app_<old>` and wait for it to be healthy, then `docker exec campus-nginx /switch.sh <old>` |
+| Redeploy a specific build | `bash deploy/deploy.sh campus-portal:<build>` (from the Jenkins container) |
+| Deploy and recovery history | `docker exec campus-jenkins cat /var/jenkins_home/campus-state/{deploys,mttr}.log` |
+| Chaos test | `bash scripts/chaos-test.sh` on the host (kills and removes the live container) |
+| Clear the result cache | Admin → System → *Clear result cache*, or `docker exec campus-redis redis-cli --scan --pattern 'result:*' \| xargs docker exec -i campus-redis redis-cli del` |
+| App logs | `docker logs -f app_$(docker exec campus-nginx cat /etc/nginx/upstream/color)` |
+
+### Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| Portal shows *"We're having a little trouble"* | PostgreSQL unreachable | `docker ps`, `docker logs campus-db`, and check `DATABASE_URL` in `.env` |
+| Blank page or endless "Connecting" | Websocket not proxied | Make sure requests go through Nginx (`/_stcore/stream` upgrade headers) |
+| `502 Bad Gateway` right after boot | No colour deployed yet on EC2 | Run the `campus-portal` pipeline once |
+| Pipeline fails at Trivy | A fixable CRITICAL CVE in the image | Read `trivy-image.txt`, bump the base image or the dependency |
+| Self-heal never fires | Webhook trigger not registered | Run `campus-selfheal` manually once, and check Grafana → Alerting → Contact points |
+| HTTP 429 in the browser | Per-IP rate limit hit | Expected behaviour; tune `rate` and `burst` in `nginx/nginx.conf` |
+
+## ⚠️ Known limitations
+
+- **Single host:** blue-green protects against bad releases, not host failure. The production path is an ALB with an Auto Scaling group across two AZs, RDS Multi-AZ and ElastiCache.
+- **Jenkins on the workload host** with the Docker socket mounted is acceptable for a demo but not for production. Use dedicated build agents.
+- **Live colour state** lives in the Nginx container. Recreating it resets the routing until the next deploy.
+- **Streamlit websockets:** open sessions reconnect to the new colour after a switch (about 1 s). New page loads are unaffected.
+
+## 🗺 Roadmap
+
+- [ ] HTTPS via ACM and an Application Load Balancer, with a custom domain on Route 53
+- [ ] Move the database to RDS and the cache to ElastiCache, with the app in private subnets
+- [ ] Secrets in AWS Secrets Manager instead of `.env`
+- [ ] Image signing (cosign) and SBOM generation (Trivy `--format cyclonedx`)
+- [ ] Alert notifications to Telegram or Slack alongside self-healing
+- [ ] Pipeline stage for automated k6 smoke tests with thresholds
+
+## 👤 Author
+
+**&lt;Your Name&gt;** · [GitHub](https://github.com/Nancy727) · [LinkedIn](https://www.linkedin.com/in/&lt;your-profile&gt;)
+
+If you found this project useful, consider giving it a ⭐.
