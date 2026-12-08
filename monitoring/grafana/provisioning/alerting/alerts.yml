@@ -1,0 +1,104 @@
+# Grafana alerting (replaces Alertmanager): alerts go to a webhook that triggers the Jenkins self-heal job.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: jenkins-selfheal
+    receivers:
+      - uid: jenkins-webhook
+        type: webhook
+        settings:
+          url: http://jenkins:8080/generic-webhook-trigger/invoke?token=campus-selfheal
+          httpMethod: POST
+
+policies:
+  - orgId: 1
+    receiver: jenkins-selfheal
+    group_by: ["alertname"]
+    group_wait: 10s
+    group_interval: 1m
+    repeat_interval: 5m
+
+groups:
+  - orgId: 1
+    name: campus-portal
+    folder: Campus Portal
+    interval: 15s
+    rules:
+      - uid: campus-app-down
+        title: App down
+        condition: C
+        for: 30s
+        noDataState: Alerting
+        execErrState: Alerting
+        labels: { severity: critical }
+        annotations: { summary: "No healthy campus-portal container is being scraped" }
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model: { refId: A, expr: 'sum(up{job="campus-app"}) or vector(0)', instant: true }
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions: [{ evaluator: { type: lt, params: [1] } }]
+
+      - uid: campus-high-latency
+        title: Result lookup p95 above 500 ms
+        condition: C
+        for: 1m
+        noDataState: OK
+        execErrState: OK
+        labels: { severity: warning }
+        annotations: { summary: "p95 result lookup latency is above 500 ms" }
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: 'histogram_quantile(0.95, sum by (le) (rate(campus_result_lookup_seconds_bucket[1m])))'
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions: [{ evaluator: { type: gt, params: [0.5] } }]
+
+      - uid: campus-high-cpu
+        title: EC2 CPU above 80%
+        condition: C
+        for: 2m
+        noDataState: OK
+        execErrState: OK
+        labels: { severity: warning }
+        annotations: { summary: "Host CPU above 80% for 2 minutes" }
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: '100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100)'
+          - refId: B
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, expression: A, reducer: last }
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions: [{ evaluator: { type: gt, params: [80] } }]

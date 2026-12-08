@@ -1,0 +1,179 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Campus Portal - VPC, public subnet, security group and one EC2 host running
+  Docker (Streamlit app, Postgres, Redis, Nginx, Jenkins, Prometheus, Grafana).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: campus-portal
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+    Description: t3.small (2 GB RAM + 2 GB swap) is the minimum that comfortably runs Jenkins alongside the app.
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 key pair for SSH
+  MyIp:
+    Type: String
+    Description: Your public IP in CIDR form (e.g. 49.36.12.34/32). Only this IP can reach SSH, Jenkins, Grafana and Prometheus.
+    AllowedPattern: '^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$'
+  GitRepoUrl:
+    Type: String
+    Description: HTTPS URL of your (public) GitHub repo, e.g. https://github.com/<you>/campus-portal.git
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    AllowedPattern: '^[A-Za-z0-9]+$'
+    ConstraintDescription: letters and digits only, at least 8
+  AdminPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+  GrafanaPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-vpc" }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-igw" }]
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-a" }]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-public-rt" }]
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  HostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Campus Portal host
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: "Portal (public)" }
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref MyIp, Description: "SSH" }
+        - { IpProtocol: tcp, FromPort: 8080, ToPort: 8080, CidrIp: !Ref MyIp, Description: "Jenkins" }
+        - { IpProtocol: tcp, FromPort: 3000, ToPort: 3000, CidrIp: !Ref MyIp, Description: "Grafana" }
+        - { IpProtocol: tcp, FromPort: 9090, ToPort: 9090, CidrIp: !Ref MyIp, Description: "Prometheus" }
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-sg" }]
+
+  HostLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required          # IMDSv2 only
+          HttpPutResponseHopLimit: 2
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+
+  Host:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref HostSecurityGroup]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref HostLaunchTemplate
+        Version: !GetAtt HostLaunchTemplate.LatestVersionNumber
+      Tags: [{ Key: Name, Value: !Sub "${ProjectName}-host" }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee /var/log/campus-bootstrap.log) 2>&1
+
+          dnf install -y docker git
+          systemctl enable --now docker
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL https://github.com/docker/compose/releases/download/v2.30.3/docker-compose-linux-x86_64 \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+          curl -fsSL https://github.com/docker/buildx/releases/download/v0.19.2/buildx-v0.19.2.linux-amd64 \
+            -o /usr/local/lib/docker/cli-plugins/docker-buildx
+          chmod +x /usr/local/lib/docker/cli-plugins/*
+          usermod -aG docker ec2-user
+
+          # 2 GB swap so Jenkins + app fit on a small instance
+          fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+          echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+
+          git clone ${GitRepoUrl} /opt/campus-portal
+          cd /opt/campus-portal
+          cat > .env <<EOF
+          DB_PASSWORD=${DbPassword}
+          DATABASE_URL=postgresql://campus:${DbPassword}@db:5432/campus
+          REDIS_URL=redis://redis:6379/0
+          ADMIN_PASSWORD=${AdminPassword}
+          GRAFANA_PASSWORD=${GrafanaPassword}
+          CACHE_ENABLED=true
+          SEED_SAMPLE_DATA=true
+          EOF
+          sed -i 's/^ *//' .env
+          chmod 600 .env
+          chown -R ec2-user:ec2-user /opt/campus-portal
+
+          docker compose --profile ci up -d --build
+          echo "BOOTSTRAP DONE"
+
+Outputs:
+  PortalUrl:
+    Value: !Sub "http://${Host.PublicDnsName}"
+  JenkinsUrl:
+    Value: !Sub "http://${Host.PublicDnsName}:8080"
+  GrafanaUrl:
+    Value: !Sub "http://${Host.PublicDnsName}:3000"
+  PrometheusUrl:
+    Value: !Sub "http://${Host.PublicDnsName}:9090"
+  SshCommand:
+    Value: !Sub "ssh -i ${KeyName}.pem ec2-user@${Host.PublicDnsName}"
+  JenkinsUnlock:
+    Value: "docker exec campus-jenkins cat /var/jenkins_home/secrets/initialAdminPassword"

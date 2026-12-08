@@ -1,0 +1,95 @@
+# Platform stack. On EC2 this is started once by CloudFormation UserData:
+#   docker compose --profile ci up -d --build
+# The app containers (app_blue / app_green) are created by Jenkins via deploy/deploy.sh.
+# Locally, run:  docker compose --profile local up -d --build   (starts app_blue too)
+name: campus
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: campus-db
+    environment:
+      POSTGRES_USER: campus
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-campus}
+      POSTGRES_DB: campus
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U campus"]
+      interval: 10s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: campus-redis
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    restart: unless-stopped
+
+  nginx:
+    build: ./nginx
+    container_name: campus-nginx
+    ports: ["80:80"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: campus-prometheus
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes: ["./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: campus-grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana:/var/lib/grafana
+    ports: ["3000:3000"]
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: campus-node-exporter
+    pid: host
+    command: ["--path.procfs=/host/proc", "--path.sysfs=/host/sys", "--path.rootfs=/rootfs"]
+    volumes: ["/proc:/host/proc:ro", "/sys:/host/sys:ro", "/:/rootfs:ro"]
+    restart: unless-stopped
+
+  jenkins:
+    profiles: ["ci"]
+    build: ./jenkins
+    container_name: campus-jenkins
+    user: root   # needs the Docker socket to build and deploy containers
+    ports: ["8080:8080"]
+    volumes:
+      - jenkins:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./.env:/opt/campus-portal/.env:ro
+    restart: unless-stopped
+
+  # Local development only: one app container on the "blue" slot.
+  app_blue:
+    profiles: ["local"]
+    build: ./app
+    container_name: app_blue
+    env_file: .env
+    environment:
+      APP_COLOR: blue
+      APP_VERSION: local
+    depends_on:
+      db: { condition: service_healthy }
+    ports: ["8501:8501"]
+
+volumes:
+  pgdata: {}
+  grafana: {}
+  jenkins: {}
+
+networks:
+  default:
+    name: campus

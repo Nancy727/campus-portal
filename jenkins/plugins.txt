@@ -1,0 +1,8 @@
+workflow-aggregator
+git
+github
+credentials-binding
+generic-webhook-trigger
+pipeline-stage-view
+timestamper
+ws-cleanup
