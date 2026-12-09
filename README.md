@@ -312,16 +312,37 @@ sequenceDiagram
 
 ## 📊 Benchmarks
 
-Measured on a `t3.small` in `ap-south-1`. Fill these in from your own runs.
+Measured on 9 December 2026 on a `t3.small` in `ap-south-1` (Mumbai), with the whole stack on one host (Jenkins, Grafana, Prometheus, PostgreSQL, Redis, Nginx, app).
 
-| Metric | Before | After | Method |
-|---|---|---|---|
-| Deployment time | _manual: … min_ | _pipeline: … min_ | Jenkins stage timings / `deploys.log` |
-| Failed requests during a release | … | **0** target | `scripts/zero-downtime-check.ps1` during a build |
-| MTTR | _manual: … min_ | _self-heal: … s_ | `scripts/chaos-test.sh` (`--manual` for baseline) |
-| Result lookup p95 at 20 browser VUs | _no cache: … ms_ | _Redis: … ms_ | `result_lookup_browser.js`, `CACHE_ENABLED` false vs true |
-| Page p95 at 500 VUs | … ms | … | `result_day.js` |
-| Image size / CRITICAL CVEs | _single-stage: … MB / …_ | _multi-stage slim: … MB / …_ | `docker images`, Trivy report |
+### Measured
+
+| Metric | Result | How it was measured |
+|---|---|---|
+| Load test (result-day page) | **200 concurrent users for 3 min 30 s: 31,362 requests, 0 failed (0.00 %)** | `k6 run -e PEAK=200 loadtest/result_day.js` |
+| Response time under that load | **avg 2.0 ms · p95 3.6 ms · max 38.7 ms** | k6 `http_req_duration` |
+| Throughput | **≈148 requests/s** (≈74 iterations/s) | k6 `http_reqs` |
+| Blue-green release | **16 s** from start to green live (health-gated, includes a 10 s drain of blue); first deploy 5 s | Jenkins build #3 / `deploys.log` |
+| Self-healing (MTTR) | **≈76 s** from `docker stop` of the live app to HTTP 200 again, with no human involved; the restart itself took **5 s** | Grafana "App down" alert → webhook → `campus-selfheal` #4, `mttr.log` |
+| Security gate | Build #1 **blocked**: CRITICAL heap-overflow CVEs in `pillow 11.3.0` (a Streamlit dependency). Patched to `13.0.0`, build #2 passed with **0 fixable CRITICAL CVEs** | Trivy image scan stage |
+
+**Caveats.** k6 ran on the EC2 host itself, so the numbers measure Nginx, the app and the cache, not internet latency, and k6 shared the 2 vCPUs with the stack. The MTTR is mostly detection time: the alert needs 30 s of `up == 0`, evaluated every 20 s.
+
+### Not yet measured
+
+| Metric | Method |
+|---|---|
+| Failed requests during a release under traffic | `scripts/zero-downtime-check.ps1` while a build runs |
+| Result lookup p95, Redis cache on vs off | `result_lookup_browser.js` with `CACHE_ENABLED` false vs true |
+| Page p95 at 500 users | `result_day.js` from a separate machine |
+| Manual deploy time and manual MTTR (baselines) | timed by hand; `scripts/chaos-test.sh --manual` |
+
+### Issues found while deploying
+
+| Problem | Fix |
+|---|---|
+| Trivy install script pointed at `v0.57.1`, whose GitHub release no longer exists (Trivy's March 2026 incident) | Copy Trivy from the pinned official image `aquasec/trivy:0.69.3` |
+| Grafana crash-looped: alert interval `15s` is not a multiple of its 10 s scheduler | Interval set to `20s` |
+| Prometheus showed a healthy app as down after every deploy: metrics only started on the first visit | `app/run.py` starts the metrics server with the process |
 
 ## 📖 Runbook
 
