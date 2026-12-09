@@ -22,4 +22,4 @@ USER app
 EXPOSE 8501 8000
 HEALTHCHECK --interval=15s --timeout=5s --start-period=25s --retries=3 \
     CMD ["python", "-m", "core.healthcheck"]
-CMD ["streamlit", "run", "main.py"]
+CMD ["python", "run.py"]

@@ -23,7 +23,7 @@ groups:
   - orgId: 1
     name: campus-portal
     folder: Campus Portal
-    interval: 15s
+    interval: 20s   # must be a multiple of Grafana's 10s scheduler tick
     rules:
       - uid: campus-app-down
         title: App down
