@@ -10,7 +10,10 @@ RUN apt-get update \
  && apt-get update \
  && apt-get install -y --no-install-recommends docker-ce-cli docker-buildx-plugin \
  && rm -rf /var/lib/apt/lists/*
-RUN curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh \
-      | sh -s -- -b /usr/local/bin v0.57.1
+# Trivy comes from its official image at a pinned version, not a curl | sh install script.
+# (Old GitHub release downloads were removed after Trivy's March 2026 security incident;
+# 0.69.3 predates the compromised 0.69.4-0.69.6 builds.)
+COPY --from=aquasec/trivy:0.69.3 /usr/local/bin/trivy /usr/local/bin/trivy
+RUN trivy --version
 COPY plugins.txt /usr/share/jenkins/ref/plugins.txt
 RUN jenkins-plugin-cli -f /usr/share/jenkins/ref/plugins.txt

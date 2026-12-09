@@ -13,8 +13,9 @@ Parameters:
     AllowedValues: [t3.micro, t3.small, t3.medium]
     Description: t3.small (2 GB RAM + 2 GB swap) is the minimum that comfortably runs Jenkins alongside the app.
   KeyName:
-    Type: AWS::EC2::KeyPair::KeyName
-    Description: Existing EC2 key pair for SSH
+    Type: String   # plain text so the console form works even when the key-pair list can't load
+    Default: campus-key
+    Description: Name of an existing EC2 key pair for SSH (e.g. campus-key)
   MyIp:
     Type: String
     Description: Your public IP in CIDR form (e.g. 49.36.12.34/32). Only this IP can reach SSH, Jenkins, Grafana and Prometheus.
