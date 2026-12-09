@@ -6,13 +6,15 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-from core import cache, canteen, metrics, results, ui
+from datetime import datetime
+
+from core import cache, canteen, metrics, results, traffic, ui
 
 ui.setup()
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 
 if not st.session_state.get("is_admin"):
-    ui.hero("Admin console", "Exam cell & canteen staff only.", eyebrow="Restricted")
+    ui.hero("Examination cell login", "Authorised exam cell and canteen staff only.", eyebrow="Restricted area")
     _, mid, _ = st.columns([1, 1.3, 1])
     with mid, st.form("login"):
         pw = st.text_input("Admin password", type="password")
@@ -26,9 +28,9 @@ if not st.session_state.get("is_admin"):
         mid.caption("⚠️ Default password in use. Set ADMIN_PASSWORD in .env.")
     st.stop()
 
-ui.hero("Admin console", "Publish results, monitor the portal and run the canteen.", eyebrow="Signed in")
-overview, res_tab, orders_tab, system_tab = st.tabs(
-    ["📊 Overview", "🎓 Results", "🍽️ Canteen orders", "⚙️ System"])
+ui.hero("Examination cell console", "Publish results, run result day and manage campus dining.", eyebrow="Signed in")
+overview, res_tab, day_tab, orders_tab, system_tab = st.tabs(
+    ["📊 Overview", "🎓 Results", "🚦 Result-day control room", "🍽️ Canteen orders", "⚙️ System"])
 
 # ---------------- Overview ----------------
 with overview:
@@ -61,6 +63,8 @@ with res_tab:
                          help="Everyone sees results the moment you switch this on.")
         if live != status["published"]:
             results.set_setting("published", "true" if live else "false")
+            if live:
+                results.set_setting("published_at", datetime.now(ui.IST).strftime("%d %b %Y, %I:%M %p"))
             metrics.ADMIN_ACTIONS.labels("publish" if live else "unpublish").inc()
             st.toast("Results are now LIVE 🎉" if live else "Results hidden")
             st.rerun()
@@ -89,6 +93,53 @@ with res_tab:
             if st.button(f"Replace all results with these {len(df)} rows", type="primary"):
                 n = results.replace_all(df)
                 st.toast(f"Imported {n} rows and cleared the result cache", icon="✅")
+
+# ---------------- Result-day control room ----------------
+with day_tab:
+    status = results.portal_status()
+
+    @st.fragment(run_every="5s")
+    def live_room():
+        ui.live_tiles(traffic.snapshot())
+        room = traffic.room_stats()
+        if room:
+            a, b, c = st.columns(3)
+            a.metric("Slots in use", f'{room["active"]} / {results.portal_status()["capacity"]}')
+            b.metric("Waiting in queue", room["queued"])
+            c.metric("Admitted from queue (total)", room["admitted_total"])
+
+    live_room()
+    st.divider()
+    left, right = st.columns([1.2, 1], gap="large")
+    with left:
+        st.markdown("#### Virtual waiting room")
+        st.caption("When thousands of students arrive at once, the portal admits up to *capacity* active sessions "
+                   "and queues the rest fairly, first come first served. Slots free up automatically when "
+                   "students close the tab.")
+        wr = st.toggle("Waiting room enabled", value=status["waiting_room"])
+        if wr != status["waiting_room"]:
+            results.set_setting("waiting_room", "true" if wr else "false")
+            metrics.ADMIN_ACTIONS.labels("waiting_room_on" if wr else "waiting_room_off").inc()
+            st.toast("Waiting room ON" if wr else "Waiting room OFF")
+            st.rerun()
+        cap = st.number_input("Capacity (active students at once)", min_value=1, max_value=100000,
+                              value=status["capacity"], step=10)
+        if cap != status["capacity"] and st.button("Save capacity", type="primary"):
+            results.set_setting("capacity", int(cap))
+            st.toast(f"Capacity set to {int(cap)}")
+            st.rerun()
+    with right:
+        st.markdown("#### Demo tip")
+        st.info("Set capacity to **1**, switch the waiting room on, then open the portal in a second "
+                "browser (or an incognito window). The second student lands in the queue and gets in "
+                "automatically when the first closes their tab.")
+        c1, c2 = st.columns(2)
+        if c1.button("Empty the queue", use_container_width=True):
+            traffic.reset_room()
+            st.toast("Queue and slots cleared")
+        if c2.button("Reset live stats", use_container_width=True):
+            traffic.reset_stats()
+            st.toast("Counters reset")
 
 # ---------------- Canteen orders ----------------
 with orders_tab:

@@ -364,6 +364,6 @@ Measured on a `t3.small` in `ap-south-1`. Fill these in from your own runs.
 
 ## 👤 Author
 
-**&lt;Your Name&gt;** · [GitHub](https://github.com/Nancy727) · [LinkedIn](https://www.linkedin.com/in/&lt;your-profile&gt;)
+**Nancy ** · [GitHub](https://github.com/Nancy727) · [LinkedIn](https://www.linkedin.com/in/&lt;your-profile&gt;)
 
 If you found this project useful, consider giving it a ⭐.

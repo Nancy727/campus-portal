@@ -3,7 +3,7 @@ import time
 
 from psycopg2.extras import execute_values
 
-from . import cache, db, metrics
+from . import cache, db, metrics, traffic
 
 REQUIRED_COLUMNS = ["roll_no", "reg_no", "name", "program", "semester",
                     "subject_code", "subject_name", "credits", "marks"]
@@ -46,6 +46,9 @@ def portal_status():
         status = {
             "published": get_setting("published", "false") == "true",
             "exam": get_setting("exam_name", DEFAULT_EXAM),
+            "published_at": get_setting("published_at", ""),
+            "waiting_room": get_setting("waiting_room", "false") == "true",
+            "capacity": int(get_setting("capacity", "200") or 200),
         }
         cache.set_json("portal:status", status, ttl=10)
     return status
@@ -70,7 +73,9 @@ def lookup(roll_no, reg_no):
         # Cache misses briefly too, so repeated wrong guesses don't hammer the DB.
         cache.set_json(key, data, ttl=3600 if data else 60)
 
-    metrics.LOOKUP_SECONDS.labels(source).observe(time.perf_counter() - start)
+    elapsed = time.perf_counter() - start
+    metrics.LOOKUP_SECONDS.labels(source).observe(elapsed)
+    traffic.record_lookup(source, elapsed)
     metrics.LOOKUPS.labels("found" if data else "not_found", source).inc()
     return (data or None), source
 

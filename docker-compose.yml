@@ -83,7 +83,7 @@ services:
       APP_VERSION: local
     depends_on:
       db: { condition: service_healthy }
-    ports: ["8501:8501"]
+    ports: ["8502:8501"]   # direct access for debugging; students go through Nginx on :80
 
 volumes:
   pgdata: {}

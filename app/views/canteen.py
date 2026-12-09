@@ -4,7 +4,7 @@ import streamlit as st
 from core import canteen, ui
 
 ui.setup()
-ui.hero("Canteen Pre-Order", "Order ahead, pick a slot, and skip the lunch queue.", eyebrow="Campus canteen")
+ui.hero("Campus Dining · Pre-order", "Order ahead from the central cafeteria, pick a pickup slot and skip the lunch queue.", eyebrow="Student services")
 
 cart = st.session_state.setdefault("cart", {})
 
